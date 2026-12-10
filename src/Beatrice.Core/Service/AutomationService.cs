@@ -1,6 +1,5 @@
-﻿using Microsoft.Extensions.Options;
-//using CliWrap;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -9,26 +8,50 @@ using Beatrice.Device;
 using Beatrice.Request;
 using Beatrice.Response;
 using Microsoft.Extensions.Logging;
-using System.Text;
+using Microsoft.Extensions.Options;
 
 namespace Beatrice.Service
 {
     public class AutomationService
     {
-        private Dictionary<string, DeviceInstance> _deviceById;
-        private ILogger _logger;
+        private readonly Dictionary<string, DeviceInstance> _deviceById;
+        private readonly ILogger _logger;
+        private readonly IHomeGraphReportStateService _reportStateService;
+        private readonly ConcurrentDictionary<string, Dictionary<string, object>> _deviceStates;
 
         public string AgentUserId { get; set; } = "agentUserId.0";
         public IReadOnlyDictionary<string, DeviceInstance> DeviceById => _deviceById;
 
-        public AutomationService(IOptions<DeviceConfiguration> deviceConfig, DeviceInstanceProvider deviceInstanceProvider, ILogger<AutomationService> logger)
+        public AutomationService(
+            IOptions<DeviceConfiguration> deviceConfig,
+            DeviceInstanceProvider deviceInstanceProvider,
+            ILogger<AutomationService> logger,
+            IHomeGraphReportStateService reportStateService = null)
         {
-            _deviceById = deviceConfig.Value.Devices.ToDictionary(k => k.Id, v => deviceInstanceProvider.Create(v));
+            _deviceById = deviceConfig.Value.Devices
+                .ToDictionary(k => k.Id, v => deviceInstanceProvider.Create(v));
             _logger = logger;
+            _reportStateService = reportStateService;
+
+            // Initialize every device with a default online=true, on=false state so QUERY always reports status.
+            _deviceStates = new ConcurrentDictionary<string, Dictionary<string, object>>(
+                _deviceById.Keys.ToDictionary(
+                    id => id,
+                    id => new Dictionary<string, object>
+                    {
+                        { "online", true },
+                        { "on", false }
+                    }
+                )
+            );
 
             foreach (var device in _deviceById)
             {
-                _logger.LogInformation("Device: Id={0}; Features={1}", device.Key, String.Join(",", device.Value.Features.Select(x => x.Instance.GetType().ToString())));
+                _logger.LogInformation(
+                    "Device: Id={0}; WillReportState={1}; Features={2}",
+                    device.Key,
+                    device.Value.WillReportState,
+                    string.Join(",", device.Value.Features.Select(x => x.Instance.GetType().ToString())));
             }
         }
 
@@ -44,6 +67,8 @@ namespace Beatrice.Service
                         return await GetStatesAsync(request.RequestId, (StatesPayload)intent.Payload);
                     case "action.devices.EXECUTE":
                         return await ExecuteAsync(request.RequestId, (ExecutePayload)intent.Payload);
+                    case "action.devices.DISCONNECT":
+                        return new { requestId = request.RequestId };
                 }
             }
             return null;
@@ -52,39 +77,78 @@ namespace Beatrice.Service
         public async Task<ExecuteActionResponse> ExecuteAsync(string requestId, ExecutePayload executePayload)
         {
             var commandResponses = new List<CommandResult>();
+            var statesToReport = new Dictionary<string, Dictionary<string, object>>();
+
             foreach (var command in executePayload.Commands)
             {
                 var successIds = new HashSet<string>();
+                var successStates = new Dictionary<string, object>();
                 var errorIdsByCode = new Dictionary<string, HashSet<string>>();
 
                 foreach (var device in command.Devices)
                 {
                     foreach (var exec in command.Execution)
                     {
-                        var errorCode = (string)null;
+                        string errorCode = null;
 
                         if (_deviceById.TryGetValue(device.Id, out var deviceImpl))
                         {
                             try
                             {
-                                _logger.LogInformation("Begin Execute: Device={0}({1}); Command={2}", deviceImpl.Definition.Name, deviceImpl.Definition.Id, exec.Command);
+                                _logger.LogInformation(
+                                    "Begin Execute: Device={0}({1}); Command={2}",
+                                    deviceImpl.Definition.Name,
+                                    deviceImpl.Definition.Id,
+                                    exec.Command);
+
                                 await deviceImpl.InvokeAsync(exec);
+
+                                var newState = BuildStateFromExecution(device.Id, exec);
+                                _deviceStates[device.Id] = newState;
+
+                                if (deviceImpl.WillReportState)
+                                {
+                                    statesToReport[device.Id] = new Dictionary<string, object>(newState);
+                                }
+
                                 successIds.Add(device.Id);
+                                foreach (var kv in newState)
+                                {
+                                    successStates[kv.Key] = kv.Value;
+                                }
+
+                                _logger.LogInformation(
+                                    "End Execute: Device={0}({1}); Command={2}; Status=SUCCESS",
+                                    deviceImpl.Definition.Name,
+                                    deviceImpl.Definition.Id,
+                                    exec.Command);
                             }
-                            catch
+                            catch (Exception ex)
                             {
-                                errorCode = String.Empty; // default errorCode
+                                errorCode = "commandInsertFailed";
+                                _logger.LogError(
+                                    ex,
+                                    "End Execute: Device={0}({1}); Command={2}; Status=ERROR; ErrorCode={3}",
+                                    deviceImpl.Definition.Name,
+                                    deviceImpl.Definition.Id,
+                                    exec.Command,
+                                    errorCode);
                             }
                         }
                         else
                         {
-                            errorCode = String.Empty; // default errorCode
+                            errorCode = "deviceNotFound";
+                            _logger.LogWarning(
+                                "End Execute: DeviceId={0}; Command={1}; Status=ERROR; ErrorCode={2}",
+                                device.Id,
+                                exec.Command,
+                                errorCode);
                         }
-                        _logger.LogInformation("End Execute: Device={0}({1}); Command={2}; ErrorCode={3}", deviceImpl.Definition.Name, deviceImpl.Definition.Id, exec.Command, errorCode);
 
                         if (errorCode != null)
                         {
-                            if (!errorIdsByCode.ContainsKey(errorCode)) errorIdsByCode[errorCode] = new HashSet<string>();
+                            if (!errorIdsByCode.ContainsKey(errorCode))
+                                errorIdsByCode[errorCode] = new HashSet<string>();
                             errorIdsByCode[errorCode].Add(device.Id);
                         }
                     }
@@ -96,11 +160,9 @@ namespace Beatrice.Service
                     {
                         Ids = successIds.ToArray(),
                         Status = "SUCCESS",
-                        States = new Dictionary<string, object>
-                        {
-                            { "on", true },
-                            { "online", true },
-                        }
+                        States = successStates.Count > 0
+                            ? successStates
+                            : new Dictionary<string, object> { { "online", true } }
                     });
                 }
 
@@ -110,12 +172,17 @@ namespace Beatrice.Service
                     {
                         commandResponses.Add(new CommandResult
                         {
-                            Ids = successIds.ToArray(),
+                            Ids = errorIdsByCode[errorCode].ToArray(),
                             Status = "ERROR",
                             ErrorCode = errorCode,
                         });
                     }
                 }
+            }
+
+            if (statesToReport.Count > 0 && _reportStateService != null)
+            {
+                await _reportStateService.ReportStateAsync(requestId, AgentUserId, statesToReport);
             }
 
             return new ExecuteActionResponse
@@ -128,44 +195,107 @@ namespace Beatrice.Service
             };
         }
 
+        private Dictionary<string, object> BuildStateFromExecution(string deviceId, ActionCommand exec)
+        {
+            var current = _deviceStates.TryGetValue(deviceId, out var existing)
+                ? new Dictionary<string, object>(existing)
+                : new Dictionary<string, object>();
+
+            current["online"] = true;
+
+            switch (exec)
+            {
+                case ActionCommand.OnOff onOff:
+                    current["on"] = onOff.On;
+                    break;
+
+                case ActionCommand.BrightnessAbsolute brightness:
+                    current["brightness"] = brightness.Brightness;
+                    break;
+
+                case ActionCommand.ColorAbsolute color:
+                    if (color.SpectrumRGB.HasValue)
+                        current["color"] = new Dictionary<string, object> { { "spectrumRgb", color.SpectrumRGB.Value } };
+                    else if (color.Temperature.HasValue)
+                        current["color"] = new Dictionary<string, object> { { "temperatureK", color.Temperature.Value } };
+                    break;
+
+                case ActionCommand.StartStop startStop:
+                    current["isRunning"] = startStop.Start;
+                    break;
+
+                case ActionCommand.PauseUnpause pauseUnpause:
+                    current["isPaused"] = pauseUnpause.Pause;
+                    break;
+
+                case ActionCommand.ActivateScene activateScene:
+                    // Scenes are stateless; nothing to track.
+                    break;
+
+                case ActionCommand.SetToggles setToggles:
+                    if (setToggles.UpdateToggleSettings != null)
+                    {
+                        foreach (var kv in setToggles.UpdateToggleSettings)
+                            current[$"toggle_{kv.Key}"] = kv.Value;
+                    }
+                    break;
+
+                case ActionCommand.ThermostatTemperatureSetPoint setpoint:
+                    current["thermostatTemperatureSetpoint"] = setpoint.ThermostatTemperatureSetpoint;
+                    break;
+
+                case ActionCommand.ThermostatSetMode setMode:
+                    current["thermostatMode"] = setMode.ThermostatMode;
+                    break;
+
+                case ActionCommand.Generic generic:
+                    if (generic.Params != null)
+                    {
+                        foreach (var kv in generic.Params)
+                            current[kv.Key] = kv.Value;
+                    }
+                    break;
+            }
+
+            return current;
+        }
+
         public async Task<QueryActionResponse> GetStatesAsync(string requestId, StatesPayload statesPayload)
         {
+            var deviceStates = new Dictionary<string, Dictionary<string, object>>();
+
+            foreach (var device in statesPayload.Devices)
+            {
+                deviceStates[device.Id] = await GetStateFromDeviceIdAsync(device.Id);
+            }
+
             return new QueryActionResponse
             {
                 RequestId = requestId,
                 Payload = new QueryActionResponse.QueryActionPayload
                 {
-                    Devices = await Task.WhenAll(statesPayload.Devices.Select(async x => await GetStateFromDeviceIdAsync(x.Id)))
+                    Devices = deviceStates
                 }
             };
         }
-        private async Task<Dictionary<string, object>> GetStateFromDeviceIdAsync(string id)
+
+        private Task<Dictionary<string, object>> GetStateFromDeviceIdAsync(string id)
         {
-            var state = new Dictionary<string, object>();
-            if (_deviceById[id].WillReportState)
+            if (!_deviceById.ContainsKey(id))
             {
-		 // https://stackoverflow.com/questions/23679283/c-sharp-execute-a-terminal-command-in-linux
-//		var result = await Cli
-//                  .Wrap("/bin/bash")
-//                  .WithArguments(" /home/pi/SMART_HOME/Scripts/report_device_state.sh " + id)
-//                  .ExecuteBufferedAsync();
-
-//		if (result.ExitCode != 0)
-//			state["on"] = false;
-//		else
-//			state["on"] = true;
-
-//                foreach (var support in _deviceById[id].Features.OfType<IDeviceSupportWithState>())
-//                {
-//                    var state2 = await support.GetStateAsync(_deviceById[id].Definition);
-//                    foreach (var keyValue in state2)
-//                    {
-//                        state[keyValue.Key] = keyValue.Value;
-//                    }
-//                }
+                return Task.FromResult(new Dictionary<string, object>
+                {
+                    { "online", false },
+                    { "status", "ERROR" },
+                    { "errorCode", "deviceNotFound" }
+                });
             }
 
-            return state;
+            var state = _deviceStates.TryGetValue(id, out var existing)
+                ? new Dictionary<string, object>(existing)
+                : new Dictionary<string, object> { { "online", true }, { "on", false } };
+
+            return Task.FromResult(state);
         }
 
         public Task<SyncActionResponse> SyncAsync(string requestId)
@@ -185,7 +315,7 @@ namespace Beatrice.Service
                             Name = new SyncActionResponse.NameResponse
                             {
                                 Name = x.Value.Definition.Name,
-                                Nicknames = (x.Value.Definition.Nicknames == null || !x.Value.Definition.Nicknames.Any()) 
+                                Nicknames = (x.Value.Definition.Nicknames == null || !x.Value.Definition.Nicknames.Any())
                                     ? new[] { x.Value.Definition.Name }
                                     : x.Value.Definition.Nicknames,
                                 DefaultNames = new[] { x.Value.Definition.Name },
@@ -199,6 +329,5 @@ namespace Beatrice.Service
                 }
             });
         }
-
     }
 }
