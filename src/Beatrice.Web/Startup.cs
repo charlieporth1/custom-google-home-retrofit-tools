@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -39,7 +39,9 @@ namespace Beatrice.Web
             services.AddOptions();
 
             var beatriceSecurityConfiguration = Configuration.GetSection("Beatrice:Security").Get<BeatriceSecurityConfiguration>();
-            services.AddBeatrice(Configuration.GetSection("Beatrice:DeviceConfiguration"));
+            services.AddBeatrice(
+                Configuration.GetSection("Beatrice:DeviceConfiguration"),
+                Configuration.GetSection("Beatrice:HomeGraph"));
             services.AddTransient<Models.UseCase.Resync>();
             services.AddTransient<Models.UseCase.ValidateUser>();
             services.AddScoped<BeatriceOpenIdConnectServerProvider>();
