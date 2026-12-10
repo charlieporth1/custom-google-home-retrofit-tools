@@ -1,4 +1,4 @@
-using Microsoft.Extensions.Options;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -8,7 +8,7 @@ using Beatrice.Device;
 using Beatrice.Request;
 using Beatrice.Response;
 using Microsoft.Extensions.Logging;
-using System;
+using Microsoft.Extensions.Options;
 
 namespace Beatrice.Service
 {
@@ -16,28 +16,24 @@ namespace Beatrice.Service
     {
         private readonly Dictionary<string, DeviceInstance> _deviceById;
         private readonly ILogger _logger;
-
-        // BUG FIX 1: Track device on/off state in memory so QUERY and EXECUTE
-        // can return real state. Previously there was no state store at all,
-        // causing QUERY to return an empty dict and the test suite to mark
-        // devices as offline.
-        //private readonly ConcurrentDictionary<string, object>[] _deviceStates;
+        private readonly IHomeGraphReportStateService _reportStateService;
         private readonly ConcurrentDictionary<string, Dictionary<string, object>> _deviceStates;
 
         public string AgentUserId { get; set; } = "agentUserId.0";
-
         public IReadOnlyDictionary<string, DeviceInstance> DeviceById => _deviceById;
 
         public AutomationService(
             IOptions<DeviceConfiguration> deviceConfig,
             DeviceInstanceProvider deviceInstanceProvider,
-            ILogger<AutomationService> logger)
+            ILogger<AutomationService> logger,
+            IHomeGraphReportStateService reportStateService = null)
         {
             _deviceById = deviceConfig.Value.Devices
                 .ToDictionary(k => k.Id, v => deviceInstanceProvider.Create(v));
             _logger = logger;
+            _reportStateService = reportStateService;
 
-            // Initialise every device as online=true, on=false
+            // Initialize every device with a default online=true, on=false state so QUERY always reports status.
             _deviceStates = new ConcurrentDictionary<string, Dictionary<string, object>>(
                 _deviceById.Keys.ToDictionary(
                     id => id,
@@ -52,8 +48,9 @@ namespace Beatrice.Service
             foreach (var device in _deviceById)
             {
                 _logger.LogInformation(
-                    "Device: Id={0}; Features={1}",
+                    "Device: Id={0}; WillReportState={1}; Features={2}",
                     device.Key,
+                    device.Value.WillReportState,
                     string.Join(",", device.Value.Features.Select(x => x.Instance.GetType().ToString())));
             }
         }
@@ -66,29 +63,21 @@ namespace Beatrice.Service
                 {
                     case "action.devices.SYNC":
                         return await SyncAsync(request.RequestId);
-
                     case "action.devices.QUERY":
                         return await GetStatesAsync(request.RequestId, (StatesPayload)intent.Payload);
-
                     case "action.devices.EXECUTE":
                         return await ExecuteAsync(request.RequestId, (ExecutePayload)intent.Payload);
-
-                    // BUG FIX 2: DISCONNECT was completely unhandled. The test
-                    // suite sends this intent and expects a 200 OK response.
-                    // An unhandled intent caused DispatchAsync to return null,
-                    // which the controller would serialize to an empty body —
-                    // a test failure.
                     case "action.devices.DISCONNECT":
                         return new { requestId = request.RequestId };
                 }
             }
-
             return null;
         }
 
         public async Task<ExecuteActionResponse> ExecuteAsync(string requestId, ExecutePayload executePayload)
         {
             var commandResponses = new List<CommandResult>();
+            var statesToReport = new Dictionary<string, Dictionary<string, object>>();
 
             foreach (var command in executePayload.Commands)
             {
@@ -114,18 +103,19 @@ namespace Beatrice.Service
 
                                 await deviceImpl.InvokeAsync(exec);
 
-                                // BUG FIX 3: Update in-memory state so QUERY
-                                // returns the correct state after EXECUTE.
-                                var newState = BuildStateFromExecution(device.Id, (ActionCommand)exec);
+                                var newState = BuildStateFromExecution(device.Id, exec);
                                 _deviceStates[device.Id] = newState;
 
-                                successIds.Add(device.Id);
+                                if (deviceImpl.WillReportState)
+                                {
+                                    statesToReport[device.Id] = new Dictionary<string, object>(newState);
+                                }
 
-                                // Use the last device's resulting state for the
-                                // response (all devices in a batch share the same
-                                // command so the states are identical).
+                                successIds.Add(device.Id);
                                 foreach (var kv in newState)
+                                {
                                     successStates[kv.Key] = kv.Value;
+                                }
 
                                 _logger.LogInformation(
                                     "End Execute: Device={0}({1}); Command={2}; Status=SUCCESS",
@@ -135,12 +125,9 @@ namespace Beatrice.Service
                             }
                             catch (Exception ex)
                             {
-                                // BUG FIX 4: Was using String.Empty as errorCode.
-                                // An empty string is not a valid Cloud-to-cloud
-                                // error code and causes test failures. Use the
-                                // canonical "commandInsertFailed" code instead.
                                 errorCode = "commandInsertFailed";
-                                _logger.LogError(ex,
+                                _logger.LogError(
+                                    ex,
                                     "End Execute: Device={0}({1}); Command={2}; Status=ERROR; ErrorCode={3}",
                                     deviceImpl.Definition.Name,
                                     deviceImpl.Definition.Id,
@@ -150,9 +137,6 @@ namespace Beatrice.Service
                         }
                         else
                         {
-                            // BUG FIX 5: Was calling deviceImpl.Definition.Name
-                            // after a failed TryGetValue, causing a
-                            // NullReferenceException. Log the ID instead.
                             errorCode = "deviceNotFound";
                             _logger.LogWarning(
                                 "End Execute: DeviceId={0}; Command={1}; Status=ERROR; ErrorCode={2}",
@@ -176,14 +160,9 @@ namespace Beatrice.Service
                     {
                         Ids = successIds.ToArray(),
                         Status = "SUCCESS",
-                        // BUG FIX 6: States was commented out. The test suite
-                        // checks that EXECUTE returns the updated device state
-                        // (at minimum "online": true). Without this, the
-                        // "online" test fails even when the command succeeded.
-                        States = successStates.Count > 0 ? successStates : new Dictionary<string, object>
-                        {
-                            { "online", true }
-                        }
+                        States = successStates.Count > 0
+                            ? successStates
+                            : new Dictionary<string, object> { { "online", true } }
                     });
                 }
 
@@ -193,15 +172,17 @@ namespace Beatrice.Service
                     {
                         commandResponses.Add(new CommandResult
                         {
-                            // BUG FIX 7: Was using successIds.ToArray() for the
-                            // error response — i.e. reporting the WRONG device
-                            // IDs in the error block. Use the actual error IDs.
                             Ids = errorIdsByCode[errorCode].ToArray(),
                             Status = "ERROR",
                             ErrorCode = errorCode,
                         });
                     }
                 }
+            }
+
+            if (statesToReport.Count > 0 && _reportStateService != null)
+            {
+                await _reportStateService.ReportStateAsync(requestId, AgentUserId, statesToReport);
             }
 
             return new ExecuteActionResponse
@@ -214,8 +195,6 @@ namespace Beatrice.Service
             };
         }
 
-        // Build a new state dictionary reflecting the result of an execution.
-        // Uses the strongly-typed ActionCommand subclasses — no Dictionary<string,object> guessing.
         private Dictionary<string, object> BuildStateFromExecution(string deviceId, ActionCommand exec)
         {
             var current = _deviceStates.TryGetValue(deviceId, out var existing)
@@ -255,8 +234,10 @@ namespace Beatrice.Service
 
                 case ActionCommand.SetToggles setToggles:
                     if (setToggles.UpdateToggleSettings != null)
+                    {
                         foreach (var kv in setToggles.UpdateToggleSettings)
                             current[$"toggle_{kv.Key}"] = kv.Value;
+                    }
                     break;
 
                 case ActionCommand.ThermostatTemperatureSetPoint setpoint:
@@ -267,24 +248,18 @@ namespace Beatrice.Service
                     current["thermostatMode"] = setMode.ThermostatMode;
                     break;
 
-                // Generic fallback for any command not covered above.
                 case ActionCommand.Generic generic:
                     if (generic.Params != null)
+                    {
                         foreach (var kv in generic.Params)
                             current[kv.Key] = kv.Value;
+                    }
                     break;
             }
 
             return current;
         }
 
-        // BUG FIX 8 (QUERY shape): Was producing an *array* of state dicts with
-        // no device IDs attached. Google's QUERY response requires a dictionary
-        // keyed by device ID:
-        //   "devices": { "id1": { "online": true, "on": false }, ... }
-        // Previously the code passed Task.WhenAll(...) which returned
-        // Dictionary<string,object>[] — an array — which is the wrong JSON shape
-        // and caused all QUERY-based tests to fail.
         public async Task<QueryActionResponse> GetStatesAsync(string requestId, StatesPayload statesPayload)
         {
             var deviceStates = new Dictionary<string, Dictionary<string, object>>();
@@ -308,8 +283,6 @@ namespace Beatrice.Service
         {
             if (!_deviceById.ContainsKey(id))
             {
-                // Unknown device — report it as offline so the test suite gets
-                // a valid (though error) response rather than a KeyNotFoundException.
                 return Task.FromResult(new Dictionary<string, object>
                 {
                     { "online", false },
@@ -318,7 +291,6 @@ namespace Beatrice.Service
                 });
             }
 
-            // Return a copy of the current tracked state (always includes "online").
             var state = _deviceStates.TryGetValue(id, out var existing)
                 ? new Dictionary<string, object>(existing)
                 : new Dictionary<string, object> { { "online", true }, { "on", false } };
@@ -329,7 +301,6 @@ namespace Beatrice.Service
         public Task<SyncActionResponse> SyncAsync(string requestId)
         {
             _logger.LogInformation("Sync: RequestId={0}", requestId);
-
             return Task.FromResult(new SyncActionResponse
             {
                 RequestId = requestId,

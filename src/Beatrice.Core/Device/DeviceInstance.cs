@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Extensions.Configuration;
@@ -29,7 +29,7 @@ namespace Beatrice.Device
                 .SelectMany(x => x.Commands.Select(y => new { Command = y, Feature = x }))
                 .ToDictionary(k => k.Command, v => v.Feature);
 
-            WillReportState = false;
+            WillReportState = definition.WillReportState;
         }
 
         private string[] GetSupportedTraits()
